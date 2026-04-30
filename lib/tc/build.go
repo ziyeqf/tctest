@@ -80,6 +80,38 @@ func (s Server) BuildLog(buildID int) (int, string, error) {
 	return s.makeGetRequest(fmt.Sprintf("/downloadBuildLog.html?buildId=%d", buildID))
 }
 
+type testOccurrencesResp struct {
+	XMLName     xml.Name         `xml:"testOccurrences"`
+	Occurrences []TestOccurrence `xml:"testOccurrence"`
+}
+
+type TestOccurrence struct {
+	Name     string `xml:"name,attr"`
+	Status   string `xml:"status,attr"`
+	Duration string `xml:"duration,attr"`
+}
+
+func (s Server) TestOccurrences(buildID int) ([]TestOccurrence, error) {
+	statusCode, body, err := s.makeGetRequest(fmt.Sprintf("/app/rest/2018.1/testOccurrences?locator=build:(id:%d),count:-1", buildID))
+	if err != nil {
+		return nil, fmt.Errorf("error looking for build %d test occurrences: %w", buildID, err)
+	}
+
+	if statusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("no test occurrences found for build ID %d", buildID)
+	}
+	if statusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP status NOT OK: %d", statusCode)
+	}
+
+	var data testOccurrencesResp
+	if err := xml.NewDecoder(strings.NewReader(body)).Decode(&data); err != nil {
+		return nil, fmt.Errorf("unable to decode test occurrence XML: %w", err)
+	}
+
+	return data.Occurrences, nil
+}
+
 func (s Server) BuildQueue(buildID int) (int, string, error) {
 	return s.makeGetRequest(fmt.Sprintf("/app/rest/2018.1/buildQueue/id:%d", buildID))
 }

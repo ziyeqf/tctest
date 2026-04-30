@@ -4,11 +4,14 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	//nolint:misspell
 	c "github.com/gookit/color"
 	"github.com/katbyte/tctest/lib/clog"
+	tclib "github.com/katbyte/tctest/lib/tc"
 	"github.com/pkg/browser"
 )
 
@@ -75,16 +78,20 @@ func (f FlagData) BuildResultsCmd(buildID int) error {
 		}
 	}
 
-	statusCode, body, err := tc.BuildLog(buildID)
-	if err != nil {
-		return fmt.Errorf("error looking for build %d results: %w", buildID, err)
-	}
+	if testOccurrences, err := tc.TestOccurrences(buildID); err == nil && len(testOccurrences) > 0 {
+		outputTestOccurrences(testOccurrences)
+	} else {
+		statusCode, body, err := tc.BuildLog(buildID)
+		if err != nil {
+			return fmt.Errorf("error looking for build %d results: %w", buildID, err)
+		}
 
-	if err := tc.CheckBuildLogStatus(statusCode, buildID); err != nil {
-		return err
-	}
+		if err := tc.CheckBuildLogStatus(statusCode, buildID); err != nil {
+			return err
+		}
 
-	outputTestResults(body)
+		outputTestResults(body)
+	}
 
 	if buildStatus == "running" && !f.TC.Build.Wait {
 		// If we didn't want to wait, and it's not finished, print a warning at the end so people notice it
@@ -103,17 +110,21 @@ func (f FlagData) BuildResultsForPRCmd(pr int) error {
 	}
 
 	for _, build := range *builds {
-		statusCode, body, err := tc.BuildLog(build.ID)
-		if err != nil {
-			return fmt.Errorf("error looking for PR %d, build %d results: %w", pr, build.ID, err)
-		}
-
-		if err := tc.CheckBuildLogStatus(statusCode, build.ID); err != nil {
-			return err
-		}
-
 		fmt.Printf("Test Results (buildID: %d, buildNumber: %d, branch: %s):\n", build.ID, build.Number, build.Branch)
-		outputTestResults(body)
+		if testOccurrences, err := tc.TestOccurrences(build.ID); err == nil && len(testOccurrences) > 0 {
+			outputTestOccurrences(testOccurrences)
+		} else {
+			statusCode, body, err := tc.BuildLog(build.ID)
+			if err != nil {
+				return fmt.Errorf("error looking for PR %d, build %d results: %w", pr, build.ID, err)
+			}
+
+			if err := tc.CheckBuildLogStatus(statusCode, build.ID); err != nil {
+				return err
+			}
+
+			outputTestResults(body)
+		}
 
 		if build.State == "running" && !f.TC.Build.Wait {
 			// If we didn't want to wait, and it's not finished, print a warning at the end so people notice it
@@ -127,10 +138,102 @@ func (f FlagData) BuildResultsForPRCmd(pr int) error {
 }
 
 func outputTestResults(body string) {
+	for _, line := range testResultLines(body) {
+		fmt.Printf("%s\n", line)
+	}
+}
+
+func testResultLines(body string) []string {
 	r := regexp.MustCompile(`^\s*--- (FAIL|PASS|SKIP):`)
+	seen := map[string]bool{}
+	lines := []string{}
+
+	body = strings.ReplaceAll(body, "|n", "\n")
 	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimRight(line, "\r")
 		if r.MatchString(line) {
-			fmt.Printf("%s\n", line)
+			if seen[line] {
+				continue
+			}
+
+			seen[line] = true
+			lines = append(lines, line)
 		}
 	}
+
+	return lines
+}
+
+func outputTestOccurrences(testOccurrences []tclib.TestOccurrence) {
+	for _, line := range testOccurrenceLines(testOccurrences) {
+		fmt.Printf("%s\n", line)
+	}
+}
+
+func testOccurrenceLines(testOccurrences []tclib.TestOccurrence) []string {
+	seen := map[string]bool{}
+	lines := []string{}
+
+	for _, status := range []string{"FAILURE", "ERROR", "SUCCESS", "SKIPPED", "UNKNOWN"} {
+		for _, testOccurrence := range testOccurrences {
+			if strings.EqualFold(testOccurrence.Status, status) {
+				if line := testOccurrenceLine(testOccurrence, seen); line != "" {
+					lines = append(lines, line)
+				}
+			}
+		}
+	}
+
+	for _, testOccurrence := range testOccurrences {
+		if line := testOccurrenceLine(testOccurrence, seen); line != "" {
+			lines = append(lines, line)
+		}
+	}
+
+	return lines
+}
+
+func testOccurrenceLine(testOccurrence tclib.TestOccurrence, seen map[string]bool) string {
+	if testOccurrence.Name == "" {
+		return ""
+	}
+
+	status := testOccurrenceGoStatus(testOccurrence.Status)
+	line := fmt.Sprintf("--- %s: %s", status, testOccurrence.Name)
+	if duration := testOccurrenceDuration(testOccurrence.Duration); duration != "" {
+		line = fmt.Sprintf("%s (%s)", line, duration)
+	}
+
+	if seen[line] {
+		return ""
+	}
+
+	seen[line] = true
+	return line
+}
+
+func testOccurrenceGoStatus(status string) string {
+	switch strings.ToUpper(status) {
+	case "FAILURE", "ERROR":
+		return "FAIL"
+	case "SUCCESS":
+		return "PASS"
+	case "SKIPPED", "UNKNOWN":
+		return "SKIP"
+	default:
+		return status
+	}
+}
+
+func testOccurrenceDuration(duration string) string {
+	if duration == "" {
+		return ""
+	}
+
+	durationMS, err := strconv.Atoi(duration)
+	if err != nil {
+		return ""
+	}
+
+	return fmt.Sprintf("%.2fs", float64(time.Duration(durationMS)*time.Millisecond)/float64(time.Second))
 }
